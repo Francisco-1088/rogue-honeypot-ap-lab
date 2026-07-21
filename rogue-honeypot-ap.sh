@@ -27,9 +27,10 @@
 #   Two independent APs work best with two radios:
 #     - wlan0 : built-in Broadcom (rogue)
 #     - wlan1 : USB adapter in AP mode (honeypot)   [recommended]
-#   With a single radio the script falls back to multi-BSS (both SSIDs on one PHY,
-#   same channel, BSSIDs differing in the locally-administered bits). Multi-BSS
-#   support depends on the driver; the built-in Broadcom handles a few virtual APs.
+#   The Pi's built-in Broadcom (brcmfmac) CANNOT run two APs at once, so with a
+#   single radio the script falls back to ALTERNATING the two SSIDs on a timer
+#   (DWELL seconds each). A scanning WIDS still sees both over time. For truly
+#   simultaneous APs, use a second (USB) radio.
 #
 # USAGE
 #   sudo ./rogue-honeypot-ap.sh start        # bring both APs up
@@ -90,22 +91,15 @@ check_deps() {
 
 iface_exists() { ip link show "$1" >/dev/null 2>&1; }
 
-# Local-admin BSSID derived from the PHY's own MAC, so multi-BSS variants are
-# valid: keep octets 2-5, force the locally-administered bit in octet 1, and
-# stamp a distinguishing last octet.
-derive_bssid() {
-  local base="$1" last_octet="$2"
-  local mac; mac="$(cat "/sys/class/net/${base}/address" 2>/dev/null || echo "00:00:00:00:00:00")"
-  IFS=':' read -r _ o2 o3 o4 o5 _ <<< "$mac"
-  printf '02:%s:%s:%s:%s:%s\n' "$o2" "$o3" "$o4" "$o5" "$last_octet"
-}
-
 # ----------------------------------------------------------------------------- #
 # Config generation                                                              #
 # ----------------------------------------------------------------------------- #
+# NOTE: we do NOT use hostapd's `bssid=` directive. The Pi's built-in Broadcom
+# driver (brcmfmac) rejects it, as do many USB adapters for the primary BSS.
+# BSSID spoofing is done at the interface level in configure_iface() instead.
 write_hostapd_conf() {
-  # $1 path  $2 iface  $3 ssid  $4 channel  $5 bssid(optional)  $6 extra-bss-block
-  local path="$1" iface="$2" ssid="$3" channel="$4" bssid="$5" extra="${6:-}"
+  # $1 path  $2 iface  $3 ssid  $4 channel
+  local path="$1" iface="$2" ssid="$3" channel="$4"
   {
     echo "interface=${iface}"
     echo "driver=nl80211"
@@ -118,10 +112,8 @@ write_hostapd_conf() {
     echo "wmm_enabled=1"
     echo "macaddr_acl=0"
     echo "ignore_broadcast_ssid=0"
-    [ -n "$bssid" ] && echo "bssid=${bssid}"
     # Open network on purpose: the lure must be trivially joinable so the
     # association is observable. No WPA block.
-    [ -n "$extra" ] && printf '%s\n' "$extra"
   } > "$path"
 }
 
@@ -158,9 +150,14 @@ free_iface() {
 }
 
 configure_iface() {
-  local iface="$1" net="$2"
+  local iface="$1" net="$2" bssid="${3:-}"
   ip link set "$iface" down
   ip addr flush dev "$iface"
+  # Spoof the BSSID at the interface level (works where hostapd bssid= is rejected).
+  if [ -n "$bssid" ]; then
+    ip link set dev "$iface" address "$bssid" \
+      || warn "Could not set MAC ${bssid} on ${iface} — hostapd will use the real MAC."
+  fi
   ip link set "$iface" up
   ip addr add "${net}.1/24" dev "$iface"
 }
@@ -172,9 +169,9 @@ start_ap() {
   local dconf="${RUN_DIR}/dnsmasq-${tag}.conf"
 
   free_iface "$iface"
-  configure_iface "$iface" "$net"
+  configure_iface "$iface" "$net" "$bssid"
 
-  write_hostapd_conf "$hconf" "$iface" "$ssid" "$channel" "$bssid"
+  write_hostapd_conf "$hconf" "$iface" "$ssid" "$channel"
   write_dnsmasq_conf "$dconf" "$iface" "$net"
 
   log "[$tag] hostapd  → SSID='${ssid}' ch=${channel} iface=${iface} ${bssid:+bssid=$bssid}"
@@ -186,6 +183,14 @@ start_ap() {
     || die "[$tag] dnsmasq failed"
 
   ok "[$tag] up."
+}
+
+# Stop the hostapd + dnsmasq belonging to one tag (used by the alternating cycle).
+kill_tag() {
+  local tag="$1"
+  for pf in "${RUN_DIR}/hostapd-${tag}.pid" "${RUN_DIR}/dnsmasq-${tag}.pid"; do
+    [ -e "$pf" ] && { kill "$(cat "$pf")" >/dev/null 2>&1 || true; rm -f "$pf"; }
+  done
 }
 
 # ----------------------------------------------------------------------------- #
@@ -201,54 +206,45 @@ cmd_start() {
 
   iface_exists "$ROGUE_IFACE" || die "Rogue iface '$ROGUE_IFACE' not found."
 
-  local single=0
-  if ! iface_exists "$HONEYPOT_IFACE" || [ "$HONEYPOT_IFACE" = "$ROGUE_IFACE" ]; then
-    single=1
-    warn "Only one radio available — running both SSIDs as multi-BSS on ${ROGUE_IFACE}."
-    warn "Both APs will share channel ${ROGUE_CHANNEL}."
-  fi
-
-  if [ "$single" -eq 0 ]; then
+  # Two independent radios → run both APs simultaneously.
+  if iface_exists "$HONEYPOT_IFACE" && [ "$HONEYPOT_IFACE" != "$ROGUE_IFACE" ]; then
     start_ap rogue    "$ROGUE_IFACE"    "$ROGUE_SSID"    "$ROGUE_CHANNEL"    "$ROGUE_SUBNET"    "$ROGUE_BSSID"
     start_ap honeypot "$HONEYPOT_IFACE" "$HONEYPOT_SSID" "$HONEYPOT_CHANNEL" "$HONEYPOT_SUBNET" "$HONEYPOT_BSSID"
-  else
-    # Multi-BSS: rogue is the primary BSS, honeypot is a bss= block on the same PHY.
-    free_iface "$ROGUE_IFACE"
-    configure_iface "$ROGUE_IFACE" "$ROGUE_SUBNET"
-    local vif="${ROGUE_IFACE}_1"
-    local hp_bssid="${HONEYPOT_BSSID:-$(derive_bssid "$ROGUE_IFACE" ff)}"
-    local extra
-    extra="$(cat <<EOF
-bss=${vif}
-ssid=${HONEYPOT_SSID}
-bssid=${hp_bssid}
-ignore_broadcast_ssid=0
-EOF
-)"
-    local hconf="${RUN_DIR}/hostapd-multi.conf"
-    write_hostapd_conf "$hconf" "$ROGUE_IFACE" "$ROGUE_SSID" "$ROGUE_CHANNEL" "$ROGUE_BSSID" "$extra"
-
-    log "[multi] hostapd → rogue='${ROGUE_SSID}' + honeypot='${HONEYPOT_SSID}' ch=${ROGUE_CHANNEL}"
-    hostapd -B -P "${RUN_DIR}/hostapd-multi.pid" -f "${LOG_DIR}/hostapd-multi.log" "$hconf" \
-      || die "[multi] hostapd failed — see ${LOG_DIR}/hostapd-multi.log"
-
-    # honeypot vif gets its own subnet + DHCP once hostapd creates it
-    sleep 1
-    ip addr add "${HONEYPOT_SUBNET}.1/24" dev "$vif" 2>/dev/null || true
-    write_dnsmasq_conf "${RUN_DIR}/dnsmasq-rogue.conf"    "$ROGUE_IFACE" "$ROGUE_SUBNET"
-    write_dnsmasq_conf "${RUN_DIR}/dnsmasq-honeypot.conf" "$vif"         "$HONEYPOT_SUBNET"
-    dnsmasq -C "${RUN_DIR}/dnsmasq-rogue.conf"    --log-facility="${LOG_DIR}/dnsmasq-rogue.log"
-    dnsmasq -C "${RUN_DIR}/dnsmasq-honeypot.conf" --log-facility="${LOG_DIR}/dnsmasq-honeypot.log"
-    ok "[multi] up."
+    echo
+    ok "Both APs live simultaneously. Detection targets:"
+    echo "    ROGUE     SSID='${ROGUE_SSID}'    on ${ROGUE_IFACE} ch ${ROGUE_CHANNEL}"
+    echo "    HONEYPOT  SSID='${HONEYPOT_SSID}' on ${HONEYPOT_IFACE} ch ${HONEYPOT_CHANNEL}${HONEYPOT_BSSID:+ (BSSID ${HONEYPOT_BSSID})}"
+    echo
+    echo "  Watch lures:   sudo $0 watch"
+    echo "  Tear down:     sudo $0 stop"
+    return 0
   fi
 
-  echo
-  ok "APs are live. Detection targets:"
-  echo "    ROGUE     SSID='${ROGUE_SSID}'    (unauthorized SSID on ch ${ROGUE_CHANNEL})"
-  echo "    HONEYPOT  SSID='${HONEYPOT_SSID}' (evil twin${HONEYPOT_BSSID:+, spoofed BSSID $HONEYPOT_BSSID})"
-  echo
-  echo "  Watch lures:   sudo $0 watch"
-  echo "  Tear down:     sudo $0 stop"
+  # Single radio → the Pi's brcmfmac cannot run two APs at once, so alternate
+  # between the two SSIDs on a timer. A scanning WIDS still sees both over time.
+  warn "Only one usable radio (${ROGUE_IFACE}). Broadcom brcmfmac can't run two"
+  warn "APs at once, so alternating rogue <-> honeypot every ${DWELL:-45}s."
+  warn "For simultaneous APs, add an AP-capable USB adapter as ${HONEYPOT_IFACE}."
+  cmd_cycle
+}
+
+# Alternating single-radio mode: bring up rogue for DWELL seconds, tear it down,
+# bring up the honeypot for DWELL seconds, repeat. Runs in the foreground.
+cmd_cycle() {
+  require_root
+  local dwell="${DWELL:-45}"
+  trap 'echo; log "Cycle interrupted — tearing down."; cmd_stop; exit 0' INT TERM
+  log "Alternating on ${ROGUE_IFACE}, ${dwell}s each. Ctrl-C to stop."
+  echo "    ROGUE     SSID='${ROGUE_SSID}'    ch ${ROGUE_CHANNEL}"
+  echo "    HONEYPOT  SSID='${HONEYPOT_SSID}' ch ${HONEYPOT_CHANNEL}${HONEYPOT_BSSID:+ (BSSID ${HONEYPOT_BSSID})}"
+  while true; do
+    start_ap rogue "$ROGUE_IFACE" "$ROGUE_SSID" "$ROGUE_CHANNEL" "$ROGUE_SUBNET" "$ROGUE_BSSID"
+    sleep "$dwell"
+    kill_tag rogue
+    start_ap honeypot "$ROGUE_IFACE" "$HONEYPOT_SSID" "$HONEYPOT_CHANNEL" "$HONEYPOT_SUBNET" "$HONEYPOT_BSSID"
+    sleep "$dwell"
+    kill_tag honeypot
+  done
 }
 
 cmd_stop() {
@@ -267,6 +263,13 @@ cmd_stop() {
     iface_exists "$iface" || continue
     ip addr flush dev "$iface" 2>/dev/null || true
     ip link set "$iface" down 2>/dev/null || true
+    # Restore the permanent (hardware) MAC if we spoofed a BSSID.
+    if command -v ethtool >/dev/null 2>&1; then
+      local perm; perm="$(ethtool -P "$iface" 2>/dev/null | awk '{print $NF}')"
+      if [ -n "$perm" ] && [ "$perm" != "00:00:00:00:00:00" ]; then
+        ip link set dev "$iface" address "$perm" 2>/dev/null || true
+      fi
+    fi
     if command -v nmcli >/dev/null 2>&1; then
       nmcli dev set "$iface" managed yes >/dev/null 2>&1 || true
     fi
@@ -280,12 +283,12 @@ cmd_status() {
   pgrep -af 'hostapd|dnsmasq' | grep -E "$RUN_DIR" || echo "  (none running)"
   echo
   echo "== Interfaces =="
-  for iface in "$ROGUE_IFACE" "$HONEYPOT_IFACE" "${ROGUE_IFACE}_1"; do
+  for iface in "$ROGUE_IFACE" "$HONEYPOT_IFACE"; do
     iface_exists "$iface" && ip -br addr show "$iface"
   done
   echo
   echo "== Associated stations =="
-  for iface in "$ROGUE_IFACE" "$HONEYPOT_IFACE" "${ROGUE_IFACE}_1"; do
+  for iface in "$ROGUE_IFACE" "$HONEYPOT_IFACE"; do
     iface_exists "$iface" || continue
     local n; n="$(iw dev "$iface" station dump 2>/dev/null | grep -c '^Station' || true)"
     printf '  %-10s %s station(s)\n' "$iface" "${n:-0}"
@@ -309,18 +312,21 @@ main() {
     stop)   cmd_stop   ;;
     status) cmd_status ;;
     watch)  cmd_watch  ;;
+    cycle)  cmd_cycle  ;;
     *) cat >&2 <<EOF
 rogue-honeypot-ap.sh — lab rogue + honeypot AP simulator (Raspberry Pi 4)
 
-Usage: sudo $0 {start|stop|status|watch}
+Usage: sudo $0 {start|stop|status|watch|cycle}
 
-  start   Bring up the rogue and honeypot APs
+  start   Bring APs up — simultaneously if two radios exist, else alternating
   stop    Tear down and restore Wi-Fi to the OS
   status  Show interfaces, associated stations, DHCP leases
   watch   Live tail of associations and DHCP activity
+  cycle   Force single-radio alternating mode (rogue <-> honeypot on a timer)
 
 Configure via env vars (see top of script), e.g.:
   sudo HONEYPOT_SSID="Corp-WiFi" HONEYPOT_CHANNEL=6 $0 start
+  sudo DWELL=30 $0 cycle          # 30s per SSID on one radio
 EOF
       exit 1 ;;
   esac

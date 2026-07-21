@@ -31,27 +31,38 @@ jurisdictions. Keep TX power low and the lab physically contained.
   - `wlan0` — built-in Broadcom → rogue
   - `wlan1` — USB adapter that supports **AP / master mode** → honeypot
     (verify with `iw list | grep -A10 'Supported interface modes'` → look for `* AP`)
-- **One radio also works**: the script falls back to **multi-BSS** (both SSIDs on
-  one PHY, same channel, distinct locally-administered BSSIDs). Multi-BSS support
-  depends on the driver; the built-in Broadcom handles a few virtual APs.
+- **One radio also works, with a caveat**: the Pi's built-in Broadcom driver
+  (`brcmfmac`) **cannot run two APs at the same time** — attempting it fails with
+  `Failed to create interface wlan0_1: -16 (Device or resource busy)`. So on a
+  single radio the script **alternates** the two SSIDs on a timer (`DWELL`
+  seconds each, default 45). A WIDS that scans/sweeps still observes both APs
+  over time; a client only ever sees one at any instant. For truly simultaneous
+  APs, add a USB adapter.
 
 ## Install deps
 
 ```bash
 sudo apt update
-sudo apt install -y hostapd dnsmasq iw rfkill iproute2
+sudo apt install -y hostapd dnsmasq iw rfkill iproute2 ethtool
 # hostapd/dnsmasq ship masked; we run them directly, so leave the services off:
 sudo systemctl disable --now hostapd dnsmasq 2>/dev/null || true
 ```
 
+(`ethtool` is optional — used to restore the hardware MAC after BSSID spoofing.)
+
 ## Run
 
 ```bash
-sudo ./rogue-honeypot-ap.sh start     # bring both APs up
-sudo ./rogue-honeypot-ap.sh watch     # live tail of associations + DHCP
+sudo ./rogue-honeypot-ap.sh start     # two radios → simultaneous; one radio → alternating
+sudo ./rogue-honeypot-ap.sh watch     # live tail of associations + DHCP (run in a 2nd shell)
 sudo ./rogue-honeypot-ap.sh status    # interfaces, associated stations, leases
 sudo ./rogue-honeypot-ap.sh stop      # tear down, restore Wi-Fi to the OS
+sudo DWELL=30 ./rogue-honeypot-ap.sh cycle   # force single-radio alternating, 30s each
 ```
+
+> On a single radio, `start`/`cycle` run in the **foreground** (they hold the
+> terminal to alternate the two SSIDs). Run `watch` from a second shell, and
+> `stop` from a third — or just Ctrl-C the cycle, which tears down cleanly.
 
 ### Make the honeypot a convincing twin
 
