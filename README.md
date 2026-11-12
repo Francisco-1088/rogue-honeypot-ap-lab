@@ -108,3 +108,19 @@ Logs live in `/var/log/rogue-honeypot-ap/`, runtime state in `/run/rogue-honeypo
   `nmcli dev set <iface> managed no`; confirm with `nmcli dev status`.
 - **No client can join** — check the channel is legal for your `COUNTRY` and the
   client is in range; open auth means no password is needed.
+
+## Pi Script Manager
+
+This repo is also a single-script *source* for the Pi Script Manager (`manifest.json` at the
+root, script `rogue-honeypot-ap`, category *fault*, admin-only). The Manager runs it as a fault,
+so it always reverts on time: from the Manager, by the Pi's own timer, after 120 s without the
+Manager, or at boot.
+
+- `pimgr_apply.sh` starts `rogue-honeypot-ap.sh cycle` as its own systemd unit
+  (`pimgr-rogueap-<job>`) and returns once the first AP is up.
+- `pimgr_revert.sh` stops that unit, runs `rogue-honeypot-ap.sh stop` (restores the MAC and hands
+  the interface back to NetworkManager) and reports client associations and DHCP leases.
+- `mode`: `alternate` (rogue and honeypot take turns every `dwell_s`), `rogue` or `honeypot` only.
+- While it runs, the Manager's host firewall lets DHCP/DNS in on the AP interface; revert closes it.
+- Logs per job: `/var/log/rogue-honeypot-ap/<job id>/`.
+- Needs `hostapd` and `dnsmasq-base` (the Manager's `fault-injector` profile installs them).

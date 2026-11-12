@@ -149,14 +149,36 @@ free_iface() {
   pkill -f "wpa_supplicant.*${iface}" >/dev/null 2>&1 || true
 }
 
+# Remember the interface's own MAC before the first spoof, so alternating back to an AP without
+# a BSSID (and `stop`) can restore it. Otherwise the rogue AP would keep the honeypot's BSSID.
+remember_mac() {
+  local f="${RUN_DIR}/orig-mac-$1"
+  [ -s "$f" ] || cat "/sys/class/net/$1/address" > "$f" 2>/dev/null || true
+}
+
+restore_mac() {
+  local iface="$1" f="${RUN_DIR}/orig-mac-$1" mac=""
+  [ -s "$f" ] && mac="$(cat "$f")"
+  if [ -z "$mac" ] && command -v ethtool >/dev/null 2>&1; then
+    mac="$(ethtool -P "$iface" 2>/dev/null | awk '{print $NF}')"
+    [ "$mac" = "00:00:00:00:00:00" ] && mac=""
+  fi
+  if [ -n "$mac" ] && [ "$mac" != "$(cat "/sys/class/net/$iface/address" 2>/dev/null)" ]; then
+    ip link set dev "$iface" address "$mac" 2>/dev/null || true
+  fi
+}
+
 configure_iface() {
   local iface="$1" net="$2" bssid="${3:-}"
   ip link set "$iface" down
   ip addr flush dev "$iface"
+  remember_mac "$iface"
   # Spoof the BSSID at the interface level (works where hostapd bssid= is rejected).
   if [ -n "$bssid" ]; then
     ip link set dev "$iface" address "$bssid" \
       || warn "Could not set MAC ${bssid} on ${iface} — hostapd will use the real MAC."
+  else
+    restore_mac "$iface"
   fi
   ip link set "$iface" up
   ip addr add "${net}.1/24" dev "$iface"
@@ -232,6 +254,7 @@ cmd_start() {
 # bring up the honeypot for DWELL seconds, repeat. Runs in the foreground.
 cmd_cycle() {
   require_root
+  mkdir -p "$RUN_DIR" "$LOG_DIR"
   local dwell="${DWELL:-45}"
   trap 'echo; log "Cycle interrupted — tearing down."; cmd_stop; exit 0' INT TERM
   log "Alternating on ${ROGUE_IFACE}, ${dwell}s each. Ctrl-C to stop."
@@ -263,13 +286,9 @@ cmd_stop() {
     iface_exists "$iface" || continue
     ip addr flush dev "$iface" 2>/dev/null || true
     ip link set "$iface" down 2>/dev/null || true
-    # Restore the permanent (hardware) MAC if we spoofed a BSSID.
-    if command -v ethtool >/dev/null 2>&1; then
-      local perm; perm="$(ethtool -P "$iface" 2>/dev/null | awk '{print $NF}')"
-      if [ -n "$perm" ] && [ "$perm" != "00:00:00:00:00:00" ]; then
-        ip link set dev "$iface" address "$perm" 2>/dev/null || true
-      fi
-    fi
+    # Restore the interface's own MAC if we spoofed a BSSID (saved copy first, then ethtool -P).
+    restore_mac "$iface"
+    rm -f "${RUN_DIR}/orig-mac-${iface}"
     if command -v nmcli >/dev/null 2>&1; then
       nmcli dev set "$iface" managed yes >/dev/null 2>&1 || true
     fi

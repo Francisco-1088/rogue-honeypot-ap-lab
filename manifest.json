@@ -1,0 +1,30 @@
+{
+  "name": "rogue-honeypot-ap",
+  "version": "1",
+  "category": "fault",
+  "description": "Rogue AP and evil-twin honeypot on the Pi's radio for WIDS/rogue detection (alternates on one radio)",
+  "entrypoint": "pimgr_apply.sh",
+  "requires_root": true,
+  "timeout_s": 45,
+  "requires": {
+    "commands": ["hostapd", "dnsmasq", "iw", "rfkill", "ip", "nmcli", "systemd-run"]
+  },
+  "params": {
+    "iface": {"type": "iface", "default": "wlan0"},
+    "mode": {"type": "enum", "choices": ["alternate", "rogue", "honeypot"], "default": "alternate"},
+    "rogue_ssid": {"type": "string", "default": "FreeWiFi-Rogue"},
+    "rogue_channel": {"type": "int", "min": 1, "max": 11, "default": 1},
+    "honeypot_ssid": {"type": "string", "default": "Corp-Guest"},
+    "honeypot_channel": {"type": "int", "min": 1, "max": 11, "default": 6},
+    "honeypot_bssid": {"type": "string", "default": "", "allow_empty": true},
+    "dwell_s": {"type": "int", "min": 15, "max": 600, "default": 45},
+    "country": {"type": "string", "default": "US"},
+    "duration_s": {"type": "int", "min": 60, "max": 3600, "default": 600}
+  },
+  "fault": {
+    "revert": "pimgr_revert.sh",
+    "duration_param": "duration_s",
+    "iface_param": "iface",
+    "max_duration_s": 3600
+  }
+}
